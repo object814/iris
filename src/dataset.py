@@ -82,6 +82,9 @@ class EpisodesDataset:
         episodes_segments = [e_s.__dict__ for e_s in episodes_segments]
         batch = {}
         for k in episodes_segments[0]:
+            # Skip None fields (e.g. proprioceptions when not available).
+            if episodes_segments[0][k] is None:
+                continue
             batch[k] = torch.stack([e_s[k] for e_s in episodes_segments])
         batch['observations'] = batch['observations'].float() / 255.0  # int8 to float and scale
         return batch

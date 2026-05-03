@@ -55,7 +55,27 @@ class Tokenizer(nn.Module):
         commitment_loss = (z.detach() - z_quantized).pow(2).mean() + beta * (z - z_quantized.detach()).pow(2).mean()
 
         reconstruction_loss = torch.abs(observations - reconstructions).mean()
-        perceptual_loss = torch.mean(self.lpips(observations, reconstructions))
+
+        # LPIPS is a pretrained VGG-based perceptual loss and only accepts
+        # 3-channel RGB input. With multi-camera observations the channel axis
+        # is 3 * N (N cameras stacked), so we compute LPIPS per camera and
+        # average across them.
+        num_channels = observations.shape[1]
+        assert num_channels % 3 == 0, f"channel count {num_channels} not a multiple of 3"
+        num_cameras = num_channels // 3
+        if num_cameras == 1:
+            perceptual_loss = torch.mean(self.lpips(observations, reconstructions))
+        else:
+            per_cam_losses = [
+                torch.mean(
+                    self.lpips(
+                        observations[:, 3 * i : 3 * (i + 1)],
+                        reconstructions[:, 3 * i : 3 * (i + 1)],
+                    )
+                )
+                for i in range(num_cameras)
+            ]
+            perceptual_loss = torch.stack(per_cam_losses).mean()
 
         return LossWithIntermediateLosses(commitment_loss=commitment_loss, reconstruction_loss=reconstruction_loss, perceptual_loss=perceptual_loss)
 

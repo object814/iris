@@ -12,7 +12,18 @@ from agent import Agent
 from dataset import EpisodesDataset
 from envs import SingleProcessEnv, MultiProcessEnv
 from episode import Episode
-from utils import EpisodeDirManager, RandomHeuristic
+from utils import EpisodeDirManager
+
+
+class UniformContinuousHeuristic:
+    """Epsilon-exploration policy: sample uniformly from [-1, 1]^act_dim."""
+
+    def __init__(self, act_dim: int):
+        self.act_dim = int(act_dim)
+
+    def act(self, obs: torch.Tensor) -> torch.Tensor:
+        batch = obs.size(0)
+        return torch.empty(batch, self.act_dim, device=obs.device).uniform_(-1.0, 1.0)
 
 
 class Collector:
@@ -22,11 +33,12 @@ class Collector:
         self.episode_dir_manager = episode_dir_manager
         self.obs = self.env.reset()
         self.episode_ids = [None] * self.env.num_envs
-        self.heuristic = RandomHeuristic(self.env.num_actions)
+        self.heuristic = UniformContinuousHeuristic(self.env.act_dim)
+        self.proprio_dim = getattr(self.env, "proprio_dim", 0)
 
     @torch.no_grad()
     def collect(self, agent: Agent, epoch: int, epsilon: float, should_sample: bool, temperature: float, burn_in: int, *, num_steps: Optional[int] = None, num_episodes: Optional[int] = None):
-        assert self.env.num_actions == agent.world_model.act_vocab_size
+        assert self.env.act_dim == agent.world_model.act_dim
         assert 0 <= epsilon <= 1
 
         assert (num_steps is None) != (num_episodes is None)
@@ -36,23 +48,29 @@ class Collector:
         steps, episodes = 0, 0
         returns = []
         observations, actions, rewards, dones = [], [], [], []
+        proprioceptions = [] if self.proprio_dim > 0 else None
 
-        burnin_obs_rec, mask_padding = None, None
+        burnin_obs_rec, mask_padding, burnin_proprio = None, None, None
         if set(self.episode_ids) != {None} and burn_in > 0:
             current_episodes = [self.dataset.get_episode(episode_id) for episode_id in self.episode_ids]
             segmented_episodes = [episode.segment(start=len(episode) - burn_in, stop=len(episode), should_pad=True) for episode in current_episodes]
             mask_padding = torch.stack([episode.mask_padding for episode in segmented_episodes], dim=0).to(agent.device)
             burnin_obs = torch.stack([episode.observations for episode in segmented_episodes], dim=0).float().div(255).to(agent.device)
             burnin_obs_rec = torch.clamp(agent.tokenizer.encode_decode(burnin_obs, should_preprocess=True, should_postprocess=True), 0, 1)
+            if self.proprio_dim > 0 and segmented_episodes[0].proprioceptions is not None:
+                burnin_proprio = torch.stack([ep.proprioceptions for ep in segmented_episodes], dim=0).to(agent.device)
 
-        agent.actor_critic.reset(n=self.env.num_envs, burnin_observations=burnin_obs_rec, mask_padding=mask_padding)
+        agent.actor_critic.reset(n=self.env.num_envs, burnin_observations=burnin_obs_rec, mask_padding=mask_padding, burnin_proprio=burnin_proprio)
         pbar = tqdm(total=num_steps if num_steps is not None else num_episodes, desc=f'Experience collection ({self.dataset.name})', file=sys.stdout)
 
         while not should_stop(steps, episodes):
 
             observations.append(self.obs)
+            if self.proprio_dim > 0:
+                proprioceptions.append(self.env.last_proprio)  # (N, proprio_dim)
             obs = rearrange(torch.FloatTensor(self.obs).div(255), 'n h w c -> n c h w').to(agent.device)
-            act = agent.act(obs, should_sample=should_sample, temperature=temperature).cpu().numpy()
+            proprio_t = torch.FloatTensor(self.env.last_proprio).to(agent.device) if self.proprio_dim > 0 else None
+            act = agent.act(obs, should_sample=should_sample, temperature=temperature, proprio=proprio_t).cpu().numpy()
 
             if random.random() < epsilon:
                 act = self.heuristic.act(obs).cpu().numpy()
@@ -72,7 +90,7 @@ class Collector:
             # Not a problem with a SingleProcessEnv.
 
             if self.env.should_reset():
-                self.add_experience_to_dataset(observations, actions, rewards, dones)
+                self.add_experience_to_dataset(observations, actions, rewards, dones, proprioceptions if self.proprio_dim > 0 else None)
 
                 new_episodes = self.env.num_envs
                 episodes += new_episodes
@@ -83,7 +101,6 @@ class Collector:
                     self.episode_dir_manager.save(episode, episode_id, epoch)
                     metrics_episode = {k: v for k, v in episode.compute_metrics().__dict__.items()}
                     metrics_episode['episode_num'] = episode_id
-                    metrics_episode['action_histogram'] = wandb.Histogram(np_histogram=np.histogram(episode.actions.numpy(), bins=np.arange(0, self.env.num_actions + 1) - 0.5, density=True))
                     to_log.append({f'{self.dataset.name}/{k}': v for k, v in metrics_episode.items()})
                     returns.append(metrics_episode['episode_return'])
 
@@ -91,10 +108,11 @@ class Collector:
                 self.episode_ids = [None] * self.env.num_envs
                 agent.actor_critic.reset(n=self.env.num_envs)
                 observations, actions, rewards, dones = [], [], [], []
+                proprioceptions = [] if self.proprio_dim > 0 else None
 
         # Add incomplete episodes to dataset, and complete them later.
         if len(observations) > 0:
-            self.add_experience_to_dataset(observations, actions, rewards, dones)
+            self.add_experience_to_dataset(observations, actions, rewards, dones, proprioceptions if self.proprio_dim > 0 else None)
 
         agent.actor_critic.clear()
 
@@ -109,15 +127,22 @@ class Collector:
 
         return to_log
 
-    def add_experience_to_dataset(self, observations: List[np.ndarray], actions: List[np.ndarray], rewards: List[np.ndarray], dones: List[np.ndarray]) -> None:
+    def add_experience_to_dataset(self, observations: List[np.ndarray], actions: List[np.ndarray], rewards: List[np.ndarray], dones: List[np.ndarray], proprioceptions: List[np.ndarray] = None) -> None:
         assert len(observations) == len(actions) == len(rewards) == len(dones)
-        for i, (o, a, r, d) in enumerate(zip(*map(lambda arr: np.swapaxes(arr, 0, 1), [observations, actions, rewards, dones]))):  # Make everything (N, T, ...) instead of (T, N, ...)
+        arrays = [observations, actions, rewards, dones]
+        if proprioceptions is not None and len(proprioceptions) > 0:
+            arrays.append(proprioceptions)
+        swapped = list(map(lambda arr: np.swapaxes(arr, 0, 1), arrays))  # (T, N, ...) -> (N, T, ...)
+        for i in range(swapped[0].shape[0]):
+            o, a, r, d = swapped[0][i], swapped[1][i], swapped[2][i], swapped[3][i]
+            p = swapped[4][i] if len(swapped) > 4 else None
             episode = Episode(
                 observations=torch.ByteTensor(o).permute(0, 3, 1, 2).contiguous(),  # channel-first
-                actions=torch.LongTensor(a),
+                actions=torch.FloatTensor(np.asarray(a, dtype=np.float32)),          # (T, act_dim) continuous
                 rewards=torch.FloatTensor(r),
                 ends=torch.LongTensor(d),
                 mask_padding=torch.ones(d.shape[0], dtype=torch.bool),
+                proprioceptions=torch.FloatTensor(np.asarray(p, dtype=np.float32)) if p is not None else None,
             )
             if self.episode_ids[i] is None:
                 self.episode_ids[i] = self.dataset.add_episode(episode)

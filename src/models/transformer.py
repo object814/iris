@@ -80,6 +80,7 @@ class SelfAttention(nn.Module):
         super().__init__()
         assert config.embed_dim % config.num_heads == 0
         assert config.attention in ('causal', 'block_causal')
+        self.attention_type = config.attention
         self.num_heads = config.num_heads
         self.key = nn.Linear(config.embed_dim, config.embed_dim)
         self.query = nn.Linear(config.embed_dim, config.embed_dim)
@@ -108,11 +109,12 @@ class SelfAttention(nn.Module):
             kv_cache.update(k, v)
             k, v = kv_cache.get()
 
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-        att = att.masked_fill(self.mask[L:L + T, :L + T] == 0, float('-inf'))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_drop(att)
-        y = att @ v
+        dropout_p = self.attn_drop.p if self.training else 0.0
+        if kv_cache is None and self.attention_type == 'causal':
+            y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p, is_causal=True)
+        else:
+            attn_mask = self.mask[L:L + T, :L + T].bool()
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
         y = rearrange(y, 'b h t e -> b t (h e)')
 
         y = self.resid_drop(self.proj(y))

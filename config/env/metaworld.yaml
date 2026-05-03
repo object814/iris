@@ -1,0 +1,13 @@
+train:
+  _target_: envs.make_metaworld
+  id: drawer-open-v3
+  size: 128
+  camera_names: [topview, front, gripperPOV]
+  max_episode_steps: 500
+
+test:
+  _target_: ${..train._target_}
+  id: ${..train.id}
+  size: ${..train.size}
+  camera_names: ${..train.camera_names}
+  max_episode_steps: ${..train.max_episode_steps}

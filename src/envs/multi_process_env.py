@@ -49,7 +49,10 @@ def child_env(child_id: int, env_fn: Callable, child_conn: Connection) -> None:
 class MultiProcessEnv(DoneTrackerEnv):
     def __init__(self, env_fn: Callable, num_envs: int, should_wait_num_envs_ratio: float) -> None:
         super().__init__(num_envs)
-        self.num_actions = env_fn().env.action_space.n
+        # Continuous action: expose dimensionality instead of vocab size.
+        probe_env = env_fn()
+        inner = getattr(probe_env, "env", probe_env)
+        self.act_dim = int(inner.action_space.shape[0])
         self.should_wait_num_envs_ratio = should_wait_num_envs_ratio
         self.processes, self.parent_conns = [], []
         for child_id in range(num_envs):

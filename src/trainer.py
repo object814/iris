@@ -1,5 +1,6 @@
 from collections import defaultdict
 from functools import partial
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -9,7 +10,13 @@ from typing import Any, Dict, Optional, Tuple
 import hydra
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
+
 import torch
+# Set default torch hub download dir
+script_dir = os.path.dirname(os.path.abspath(__file__))
+cache_dir = os.path.join(script_dir, ".cache", "torch", "hub")
+torch.hub.set_dir(cache_dir)
+
 import torch.nn as nn
 from tqdm import tqdm
 import wandb
@@ -80,8 +87,9 @@ class Trainer:
         env = train_env if self.cfg.training.should else test_env
 
         tokenizer = instantiate(cfg.tokenizer)
-        world_model = WorldModel(obs_vocab_size=tokenizer.vocab_size, act_vocab_size=env.num_actions, config=instantiate(cfg.world_model))
-        actor_critic = ActorCritic(**cfg.actor_critic, act_vocab_size=env.num_actions)
+        proprio_dim = getattr(env, "proprio_dim", 0)
+        world_model = WorldModel(obs_vocab_size=tokenizer.vocab_size, act_dim=env.act_dim, config=instantiate(cfg.world_model), proprio_dim=proprio_dim)
+        actor_critic = ActorCritic(**cfg.actor_critic, act_dim=env.act_dim, proprio_dim=proprio_dim)
         self.agent = Agent(tokenizer, world_model, actor_critic).to(self.device)
         print(f'{sum(p.numel() for p in self.agent.tokenizer.parameters())} parameters in agent.tokenizer')
         print(f'{sum(p.numel() for p in self.agent.world_model.parameters())} parameters in agent.world_model')
@@ -158,7 +166,9 @@ class Trainer:
                 batch = self.train_dataset.sample_batch(batch_num_samples, sequence_length, sample_from_start)
                 batch = self._to_device(batch)
 
-                losses = component.compute_loss(batch, **kwargs_loss) / grad_acc_steps
+                use_autocast = str(component) != "actor_critic"
+                with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_autocast):
+                    losses = component.compute_loss(batch, **kwargs_loss) / grad_acc_steps
                 loss_total_step = losses.loss_total
                 loss_total_step.backward()
                 loss_total_epoch += loss_total_step.item() / steps_per_epoch
@@ -236,7 +246,8 @@ class Trainer:
 
             metrics_episode = {k: v for k, v in episode.compute_metrics().__dict__.items()}
             metrics_episode['episode_num'] = episode_id
-            metrics_episode['action_histogram'] = wandb.Histogram(episode.actions.numpy(), num_bins=self.agent.world_model.act_vocab_size)
+            # Continuous actions: log the mean per-dim magnitude instead of a histogram over a vocab.
+            metrics_episode['action_abs_mean'] = float(episode.actions.abs().mean().item())
             to_log.append({f'{mode_str}/{k}': v for k, v in metrics_episode.items()})
 
         return to_log

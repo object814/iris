@@ -1,8 +1,8 @@
 from pathlib import Path
 
 import torch
-from torch.distributions.categorical import Categorical
 import torch.nn as nn
+from torch.distributions import Normal
 
 from models.actor_critic import ActorCritic
 from models.tokenizer import Tokenizer
@@ -30,8 +30,22 @@ class Agent(nn.Module):
         if load_actor_critic:
             self.actor_critic.load_state_dict(extract_state_dict(agent_state_dict, 'actor_critic'))
 
-    def act(self, obs: torch.FloatTensor, should_sample: bool = True, temperature: float = 1.0) -> torch.LongTensor:
-        input_ac = obs if self.actor_critic.use_original_obs else torch.clamp(self.tokenizer.encode_decode(obs, should_preprocess=True, should_postprocess=True), 0, 1)
-        logits_actions = self.actor_critic(input_ac).logits_actions[:, -1] / temperature
-        act_token = Categorical(logits=logits_actions).sample() if should_sample else logits_actions.argmax(dim=-1)
-        return act_token
+    def act(self, obs: torch.FloatTensor, should_sample: bool = True, temperature: float = 1.0, proprio: torch.FloatTensor = None) -> torch.FloatTensor:
+        """Produce a continuous action in [-1, 1].
+
+        Uses the dreamer-style `Normal(tanh(raw_mean), std)` policy. Sampled
+        actions are clipped to [-1, 1] at the env boundary. `should_sample=False`
+        returns the mean directly (deterministic greedy mode). `temperature`
+        multiplies the learned std (>1 = more exploration, <1 = more greedy).
+        """
+        input_ac = obs if self.actor_critic.use_original_obs else torch.clamp(
+            self.tokenizer.encode_decode(obs, should_preprocess=True, should_postprocess=True), 0, 1,
+        )
+        outputs = self.actor_critic(input_ac, proprio=proprio)
+        mean = outputs.actor_mean[:, -1]  # (B, act_dim), already tanh-squashed
+        std = outputs.actor_std[:, -1]    # (B, act_dim), already in [min_std, max_std]
+        if should_sample:
+            action = Normal(mean, std * float(temperature)).sample()
+        else:
+            action = mean
+        return action.clamp(-1.0, 1.0)

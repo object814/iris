@@ -1,0 +1,8 @@
+use_original_obs: False
+# Match tokenizer resolution and channel count (3 cameras * 3 RGB).
+in_channels: 9
+resolution: 128
+# Dreamer-v3 actor-parametrization defaults: std is learned per-dim and clamped
+# to [min_std, max_std]. Matches dreamerv3/configs.yaml metaworld actor.
+min_std: 0.1
+max_std: 1.0
